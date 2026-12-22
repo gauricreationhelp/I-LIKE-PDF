@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+Disallow: /my-files.html
+Sitemap: https://gauricreationhelp.github.io/pdf-tools-site/sitemap.xml
