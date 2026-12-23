@@ -361,6 +361,25 @@ if(ws){
     }
     return{readPage,layoutPage,docxBlob};
   })();
+  /* Protect and Unlock: qpdf compiled to WebAssembly does the real encryption */
+  async function qpdfRun(data,job){
+    if(typeof window.Module!=='function')throw Error('ENGINE');
+    const tag=document.querySelector('script[src*="qpdf-wasm"]'),wasm=window.__qpdfWasm||(tag?tag.src.replace(/qpdf\.js$/,'qpdf.wasm'):'');
+    let m;try{m=await window.Module({noInitialRun:true,locateFile:f=>/\.wasm$/.test(f)?wasm:f,print:()=>{},printErr:()=>{}})}catch(e){throw Error('ENGINE')}
+    m.FS.writeFile('/in.pdf',data);m.FS.writeFile('/job.json',new TextEncoder().encode(JSON.stringify({inputFile:'/in.pdf',outputFile:'/out.pdf',...job})));
+    let code;try{code=m.callMain(['--job-json-file=/job.json'])}catch(e){code=e&&e.status!==undefined?e.status:2}
+    let out=null;try{out=m.FS.readFile('/out.pdf')}catch(e){}
+    return code===2?null:out;
+  }
+  /* ask pdf.js: does it open, does it need a password, and is the file encrypted at all */
+  async function pdfProbe(data,pw){
+    try{
+      const d=await pdfjsLib.getDocument({data:data.slice(),password:pw||undefined}).promise,perms=await d.getPermissions();
+      try{d.destroy()}catch(e){}
+      return{state:'open',encrypted:perms!==null&&perms!==undefined};
+    }catch(e){return e&&e.name==='PasswordException'?{state:e.code===2?'wrong':'need',encrypted:true}:{state:'bad',encrypted:false}}
+  }
+  const DAMAGED='This file could not be read. It may be damaged.';
   const LOSTMSG=n=>`${n} character${n>1?'s':''} could not be read from this PDF's fonts and ${n>1?'are':'is'} missing from the result. Please check the file before you use it.`;
   let pgs=[],tk=0,busy=false,cr={x0:.06,y0:.06,x1:.94,y1:.94},cropMode='drag',cpdf=null,cpage=1,ctk=0,rbusy=false,sig=null,sg={fx:.55,fy:.72,fw:.3};
   const R={
@@ -403,6 +422,24 @@ if(ws){
         p.drawImage(img,{x:B.x+X,y:B.y+Y,width:W,height:H,rotate:degrees(a)});
       });
       return pdfOut(s,base(fs[0])+'_signed.pdf');
+    },
+    async protect(fs){
+      const pw=$('#pw1').value,bytes=new TextEncoder().encode(pw).length;
+      if(!pw)throw Error('Enter a password.');
+      if([...pw].length<4)throw Error('Use a password with at least 4 characters.');
+      if(bytes>127)throw Error('Use a shorter password. The limit is 127 bytes, about 127 letters or 42 Hindi letters.');
+      if(pw!==$('#pw2').value)throw Error('The two passwords are not the same.');
+      const data=new Uint8Array(await fs[0].arrayBuffer()),out=await qpdfRun(data,{encrypt:{userPassword:pw,ownerPassword:pw,'256bit':{}}});
+      if(!out)throw Error((await pdfProbe(data,'')).state==='need'?'This PDF already has a password. Unlock it first, then protect it again.':DAMAGED);
+      return{blob:new Blob([out],{type:'application/pdf'}),name:base(fs[0])+'_protected.pdf'};
+    },
+    async unlock(fs){
+      const pw=$('#upw').value,data=new Uint8Array(await fs[0].arrayBuffer());
+      const pr=await pdfProbe(data,pw);
+      if(pr.state==='open'&&!pr.encrypted)throw Error('This PDF is not locked. There is nothing to unlock.');
+      const out=await qpdfRun(data,{password:pw,decrypt:''});
+      if(!out){const p=(await pdfProbe(data,pw)).state;throw Error(p==='need'?'This PDF needs a password to open. Type it in the password box, then try again.':p==='wrong'?'That password is not correct.':p==='bad'?DAMAGED:'This PDF could not be unlocked.')}
+      return{blob:new Blob([out],{type:'application/pdf'}),name:base(fs[0])+'_unlocked.pdf'};
     },
     async pdf2word(fs){
       const b1=await fs[0].arrayBuffer(),b2=await fs[0].arrayBuffer(),pdf=await pdfjsLib.getDocument({data:b1}).promise,lib=await PD.load(b2,{ignoreEncryption:true}).catch(()=>null),out=[];
@@ -733,7 +770,8 @@ if(ws){
       showDone(r,user?await save(r):'Log in to keep a copy in My files.');
     }catch(e){
       let m=e.message||String(e);
-      if(e.name==='PasswordException')m='This PDF is password protected. Remove the password first.';
+      if(m==='ENGINE')m='Could not load the security engine. Check your internet connection, reload the page and try again.';
+      else if(e.name==='PasswordException')m='This PDF is password protected. Remove the password first.';
       else if(/parse|Invalid PDF|No PDF header/i.test(m))m='This file could not be read. It may be damaged.';
       $('#res').innerHTML=`<div class="msg err" role="alert">${esc(m)}</div>`;
     }finally{go.disabled=false}

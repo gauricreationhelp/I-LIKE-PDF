@@ -193,3 +193,6 @@ input[type=number]{width:100%;min-height:48px;padding:0 14px;font:inherit;color:
 /* workspace: full width, screen-high on desktop (overrides the old single-card .ws) */
 .ws{max-width:none;margin:20px 0 0;padding:0;border:0;border-radius:0;background:none;box-shadow:none}
 @media(min-width:901px){.work{height:min(840px,calc(100vh - 110px));min-height:520px}.side{overflow:auto}}
+
+.chk{display:flex;align-items:center;gap:10px;min-height:44px;margin:4px 0;font-weight:500;cursor:pointer}
+.chk input{width:20px;height:20px;margin:0}
