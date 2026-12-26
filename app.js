@@ -359,7 +359,81 @@ if(ws){
       z.file('word/document.xml',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NS}><w:body>${body.join('')}</w:body></w:document>`);
       return z.generateAsync({type:'blob',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',compression:'DEFLATE'});
     }
-    return{readPage,layoutPage,docxBlob};
+    /* Exact look: page graphics become a background picture, every line of text an editable box at the same spot */
+    async function drawPage(pg,sc,noText){
+      const vp=pg.getViewport({scale:sc}),c=document.createElement('canvas');c.width=Math.ceil(vp.width);c.height=Math.ceil(vp.height);
+      const x=c.getContext('2d',{willReadFrequently:true}),P=CanvasRenderingContext2D.prototype,keep=[P.fillText,P.strokeText];
+      /* upright text is skipped; rotated text stays in the picture */
+      const skip=fn=>function(...a){const m=this.getTransform();if(Math.abs(m.b)>.2*Math.hypot(m.a,m.b))fn.apply(this,a)};
+      if(noText){P.fillText=skip(keep[0]);P.strokeText=skip(keep[1])}
+      try{await pg.render({canvasContext:x,viewport:vp,intent:'print',background:'#fff'}).promise}
+      finally{[P.fillText,P.strokeText]=keep}
+      return c;
+    }
+    /* colour of the pixels that only the text painted; null means the text is not visible */
+    function inkColor(a,b,W,box){
+      let best=0,n=0,r=0,g=0,bl=0;const hit=[];
+      for(let y=box.y0;y<box.y1;y++)for(let x=box.x0;x<box.x1;x++){
+        const i=(y*W+x)*4,d=Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]);
+        if(d>30){hit.push(i,d);if(d>best)best=d}
+      }
+      for(let k=0;k<hit.length;k+=2)if(hit[k+1]>=best*.8){const i=hit[k];r+=a[i];g+=a[i+1];bl+=a[i+2];n++}
+      return n?[r,g,bl].map(v=>Math.round(v/n)).map(v=>v<24?0:v>240?255:v).map(v=>v.toString(16).padStart(2,'0')).join('').toUpperCase():null;
+    }
+    async function picture(c){
+      const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;
+      let blank=true;for(let i=0;i<d.length;i+=4)if(d[i]<250||d[i+1]<250||d[i+2]<250){blank=false;break}
+      if(blank)return null;
+      const get=(t,q)=>new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error('This page is too large for this device.')),t,q));
+      const png=await get('image/png'),jpg=await get('image/jpeg',.92),usePng=png.size<jpg.size*2,b=usePng?png:jpg;
+      return{ext:usePng?'png':'jpeg',data:await b.arrayBuffer()};
+    }
+    async function exactPage(pg,lib,idx){
+      const P=await readPage(pg,lib,idx),sc=Math.min(2.5,Math.sqrt(5e6/(P.W*P.H)));
+      const full=await drawPage(pg,sc,false),W=full.width,H=full.height,texts=[];
+      let bg=full;
+      if(!P.lost){ /* unreadable letters: keep the whole page as a picture so nothing disappears */
+        bg=await drawPage(pg,sc,true);
+        const a=full.getContext('2d').getImageData(0,0,W,H).data,b=bg.getContext('2d').getImageData(0,0,W,H).data;
+        for(const L of P.lines)for(const s of L.segs){
+          const color=inkColor(a,b,W,{x0:Math.max(0,Math.floor(s.x*sc)),x1:Math.min(W,Math.ceil(s.x2*sc)),y0:Math.max(0,Math.floor((L.y-.9*s.size)*sc)),y1:Math.min(H,Math.ceil((L.y+.3*s.size)*sc))});
+          if(color)texts.push({x:s.x,y:L.y,w:s.x2-s.x,size:s.size,runs:s.runs,color});
+        }
+      }
+      const out={W:P.W,H:P.H,texts,img:await picture(bg),lost:P.lost};
+      full.width=bg.width=0;return out;
+    }
+    const PUA={'\uF0B7':'•','\uF0A7':'▪','\uF0D8':'➢','\uF0FC':'✓'};
+    async function exactDocx(pages){
+      const z=new JSZip(),rels=[],body=[],meas=document.createElement('canvas').getContext('2d'),E=v=>Math.round(v*12700);
+      let id=0;
+      const anchor=(x,y,w,h,behind,graphic)=>{id++;return `<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="${id}" behindDoc="${behind?1:0}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>${E(x)}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>${E(y)}</wp:posOffset></wp:positionV><wp:extent cx="${E(w)}" cy="${E(h)}"/><wp:wrapNone/><wp:docPr id="${id}" name="Object ${id}"/><a:graphic>${graphic}</a:graphic></wp:anchor>`};
+      pages.forEach((P,pi)=>{
+        const k=Math.min(1,1584/Math.max(P.W,P.H)),W=P.W*k,H=P.H*k;let runs='';
+        if(P.img){
+          const rid='img'+pi,name=`media/page${pi+1}.${P.img.ext}`;z.file('word/'+name,P.img.data);
+          rels.push(`<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="${name}"/>`);
+          runs+=`<w:r><w:drawing>${anchor(0,0,W,H,true,`<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="page${pi+1}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${E(W)}" cy="${E(H)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData>`)}</w:drawing></w:r>`;
+        }
+        for(const t of P.texts){
+          const size=t.size*k,hs=Math.max(2,Math.round(size*2)),list=t.runs.map(r=>({...r,s:r.s.replace(/[\uF000-\uF0FF]/g,c=>PUA[c]||c)}));
+          let natural=0;for(const r of list){meas.font=`${r.i?'italic ':''}${r.b?'bold ':''}100px "${r.f}"`;natural+=meas.measureText(r.s).width*hs/200}
+          const scale=natural?Math.min(200,Math.max(50,Math.floor(t.w*k/natural*100))):100;
+          const rx=list.map(r=>`<w:r><w:rPr><w:rFonts w:ascii="${Q(r.f)}" w:hAnsi="${Q(r.f)}" w:eastAsia="${Q(r.f)}" w:cs="${Q(r.f)}"/>${r.b?'<w:b/><w:bCs/>':''}${r.i?'<w:i/><w:iCs/>':''}<w:color w:val="${t.color}"/><w:w w:val="${scale}"/><w:sz w:val="${hs}"/><w:szCs w:val="${hs}"/></w:rPr><w:t xml:space="preserve">${X(r.s)}</w:t></w:r>`).join('');
+          const L=size*1.2,bw=t.w*k*1.15+size,bh=L*1.25;
+          runs+=`<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>${anchor(t.x*k,t.y*k-.8*L,bw,bh,false,`<a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${E(bw)}" cy="${E(bh)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></wps:spPr><wps:txbx><w:txbxContent><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="${tw(L)}" w:lineRule="exact"/></w:pPr>${rx}</w:p></w:txbxContent></wps:txbx><wps:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0"><a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData>`)}</w:drawing></mc:Choice></mc:AlternateContent></w:r>`;
+        }
+        const sect=`<w:sectPr><w:pgSz w:w="${tw(W)}" w:h="${tw(H)}"${W>H?' w:orient="landscape"':''}/><w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>`;
+        body.push(`<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>${pi<pages.length-1?sect:''}</w:pPr>${runs}</w:p>${pi<pages.length-1?'':sect}`);
+      });
+      const H='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',O='http://schemas.openxmlformats.org/',R=O+'package/2006/relationships';
+      z.file('[Content_Types].xml',`${H}<Types xmlns="${O}package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`);
+      z.file('_rels/.rels',`${H}<Relationships xmlns="${R}"><Relationship Id="rId1" Type="${O}officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+      z.file('word/_rels/document.xml.rels',`${H}<Relationships xmlns="${R}">${rels.join('')}</Relationships>`);
+      z.file('word/document.xml',`${H}<w:document xmlns:w="${O}wordprocessingml/2006/main" xmlns:r="${O}officeDocument/2006/relationships" xmlns:wp="${O}drawingml/2006/wordprocessingDrawing" xmlns:a="${O}drawingml/2006/main" xmlns:pic="${O}drawingml/2006/picture" xmlns:mc="${O}markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>${body.join('')}</w:body></w:document>`);
+      return z.generateAsync({type:'blob',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',compression:'DEFLATE'});
+    }
+    return{readPage,layoutPage,docxBlob,exactPage,exactDocx};
   })();
   /* Protect and Unlock: qpdf compiled to WebAssembly does the real encryption */
   async function qpdfRun(data,job){
@@ -443,6 +517,11 @@ if(ws){
     },
     async pdf2word(fs){
       const b1=await fs[0].arrayBuffer(),b2=await fs[0].arrayBuffer(),pdf=await pdfjsLib.getDocument({data:b1}).promise,lib=await PD.load(b2,{ignoreEncryption:true}).catch(()=>null),out=[];
+      if(!$('#m-flow')?.checked){
+        for(let i=1;i<=pdf.numPages;i++){status(`Converting page ${i} of ${pdf.numPages}…`);out.push(await DW.exactPage(await pdf.getPage(i),lib,i-1))}
+        const pics=out.filter(p=>!p.texts.length).length;
+        return{blob:await DW.exactDocx(out),name:base(fs[0])+'.docx',warn:pics?`${pics} of ${out.length} page(s) have no editable text (scanned or unreadable letters). They are kept as pictures.`:''};
+      }
       for(let i=1;i<=pdf.numPages;i++){status(`Converting page ${i} of ${pdf.numPages}…`);out.push(DW.layoutPage(await DW.readPage(await pdf.getPage(i),lib,i-1)))}
       if(out.every(p=>p.empty))throw Error('No text found. This looks like a scanned PDF, which holds only pictures of pages.');
       const lost=out.reduce((a,p)=>a+(p.lost||0),0);

@@ -196,3 +196,7 @@ input[type=number]{width:100%;min-height:48px;padding:0 14px;font:inherit;color:
 
 .chk{display:flex;align-items:center;gap:10px;min-height:44px;margin:4px 0;font-weight:500;cursor:pointer}
 .chk input{width:20px;height:20px;margin:0}
+
+.modes{border:0;padding:0;margin:0;display:grid;gap:8px}.modes legend{font-weight:700;margin-bottom:8px}
+.modes label{display:flex;gap:10px;align-items:flex-start;border:1.5px solid #d9dce8;border-radius:10px;padding:12px;cursor:pointer;font-size:.86rem;line-height:1.45}
+.modes b{display:block;font-size:.95rem}.modes label:has(:checked){border-color:#3b7dd8;background:#eef5fd}
