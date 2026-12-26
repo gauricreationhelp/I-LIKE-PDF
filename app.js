@@ -9,6 +9,9 @@ let user=null;
 /* menu */
 const bg=$('.burger');if(bg)bg.onclick=()=>bg.setAttribute('aria-expanded',$('.hd').classList.toggle('open'));
 
+/* header dropdowns close on outside click */
+document.addEventListener('click',e=>$$('details.dd[open]').forEach(d=>{if(!d.contains(e.target))d.open=false}));
+
 /* mega menu */
 const ab=$('#allbtn'),mg=$('#mega');
 if(ab){
@@ -438,6 +441,7 @@ if(ws){
       z.file('word/document.xml',`${H}<w:document xmlns:w="${O}wordprocessingml/2006/main" xmlns:r="${O}officeDocument/2006/relationships" xmlns:wp="${O}drawingml/2006/wordprocessingDrawing" xmlns:a="${O}drawingml/2006/main" xmlns:pic="${O}drawingml/2006/picture" xmlns:mc="${O}markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>${body.join('')}</w:body></w:document>`);
       return z.generateAsync({type:'blob',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',compression:'DEFLATE'});
     }
+    window.DW={readPage};
     return{readPage,layoutPage,docxBlob,exactPage,exactDocx,drawPage,inkColor};
   })();
   /* PDF to Excel: rebuild the grid from the ruled lines, fills and text positions of each page */
@@ -1121,6 +1125,10 @@ if(ws){
       const z=new JSZip();done.forEach((d,i)=>z.file((z.file(d.name)?i+1+'_':'')+d.name,d.blob));
       return{blob:await z.generateAsync({type:'blob'}),name:'pdf_files.zip',warn};
     },
+    async edit(fs){
+      status('Saving your changes…');const r=await window.PDFEditor.save();
+      return{blob:r.blob,name:base(fs[0])+'_edited.pdf',warn:r.covered?'Erased or changed text is covered, not removed, so it can still be copied from the file. Use the Redact tool to remove private content for good.':''};
+    },
     async pdf2txt(fs){
       const b1=await fs[0].arrayBuffer(),b2=await fs[0].arrayBuffer(),pdf=await pdfjsLib.getDocument({data:b1}).promise,lib=await PD.load(b2,{ignoreEncryption:true}).catch(()=>null);let out='',lost=0;
       for(let i=1;i<=pdf.numPages;i++){
@@ -1242,6 +1250,7 @@ if(ws){
     const w=files.length>0;
     $('#up').hidden=w;$('#work').hidden=!w;document.body.classList.toggle('working',w);
     files.forEach(loadMeta);drawCards();
+    if(key==='edit')window.PDFEditor.open(files[0]);
     if(!w){$('#res').innerHTML='';$('#side').classList.remove('fin')}
   }
   const add=l=>{
