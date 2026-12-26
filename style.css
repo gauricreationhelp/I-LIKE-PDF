@@ -200,3 +200,6 @@ input[type=number]{width:100%;min-height:48px;padding:0 14px;font:inherit;color:
 .modes{border:0;padding:0;margin:0;display:grid;gap:8px}.modes legend{font-weight:700;margin-bottom:8px}
 .modes label{display:flex;gap:10px;align-items:flex-start;border:1.5px solid #d9dce8;border-radius:10px;padding:12px;cursor:pointer;font-size:.86rem;line-height:1.45}
 .modes b{display:block;font-size:.95rem}.modes label:has(:checked){border-color:#3b7dd8;background:#eef5fd}
+
+.ttl{position:fixed;right:14px;bottom:calc(14px + env(safe-area-inset-bottom,0px));z-index:40;border:0;border-radius:999px;padding:10px 16px;background:#1a2040;color:#fff;font:600 .85rem inherit;cursor:pointer;font-variant-numeric:tabular-nums}
+.ttlbox{border:0;border-radius:14px;padding:24px;text-align:center;max-width:380px}.ttlbox::backdrop{background:rgba(10,14,40,.5)}.clock{display:flex;justify-content:center;gap:22px;margin:18px 0}.clock b{display:block;font-size:2.2rem;font-variant-numeric:tabular-nums}

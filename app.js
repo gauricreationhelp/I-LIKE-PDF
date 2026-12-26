@@ -54,7 +54,12 @@ $('#af').onsubmit=async e=>{
   }catch(err){am.textContent=friendly(err)}
   b.disabled=false;
 };
-if(sb)sb.auth.onAuthStateChange((_e,s)=>{user=s?s.user:null;drawWho();if(window.onUser)setTimeout(window.onUser,0)});
+async function expire(){
+  const {data}=await sb.from('file_history').select('output_path').like('output_path','%/ttl-%').lt('created_at',new Date(Date.now()-36e5).toISOString());
+  if(!data?.length)return;const p=data.map(d=>d.output_path),r=await sb.storage.from('pdf-files').remove(p);
+  if(!r.error){await sb.from('file_history').delete().in('output_path',p);if(window.onUser)window.onUser()}
+}
+if(sb)sb.auth.onAuthStateChange((_e,s)=>{user=s?s.user:null;drawWho();if(user)setTimeout(expire,0);if(window.onUser)setTimeout(window.onUser,0)});
 drawWho();
 
 /* ---------- My files ---------- */
@@ -616,6 +621,179 @@ if(ws){
     return{convert};
   })();
 
+  /* Excel to PDF: read the workbook's values and styles, then draw them page by page */
+  const E2P=(()=>{
+    const all=(n,t)=>n?[...n.getElementsByTagNameNS('*',t)]:[],one=(n,t)=>all(n,t)[0],at=(n,a)=>n?n.getAttribute(a):null;
+    const colNo=s=>[...s].reduce((n,c)=>n*26+c.charCodeAt(0)-64,0)-1,ref=r=>{const m=r.match(/([A-Z]+)(\d+)/);return[+m[2]-1,colNo(m[1])]};
+    function format(v,code){
+      const general=x=>String(parseFloat(x.toPrecision(11)));
+      if(!code||/^(general|@)$/i.test(code))return general(v);
+      const parts=code.match(/(?:"[^"]*"|\\.|[^;])+/g)||[code];
+      let sec,cond=parts.some(p=>/\[[<>=]/.test(p)),minus=false;
+      if(cond)sec=parts.find(p=>{const m=p.match(/\[([<>]=?|=)(-?[\d.]+)\]/);if(!m)return true;const n=+m[2];return{'>':v>n,'<':v<n,'>=':v>=n,'<=':v<=n,'=':v===n}[m[1]]});
+      else{sec=v<0&&parts[1]?parts[1]:v===0&&parts[2]?parts[2]:parts[0];minus=v<0&&!parts[1]}
+      if(v<0&&cond)minus=true;
+      const bare=sec.replace(/"[^"]*"|\\.|\[[^\]]*\]/g,'');
+      if(/[dmyhs]/i.test(bare)&&!/[0#]/.test(bare.replace(/s\.0+/,''))){
+        const d=new Date(Math.round((v-25569)*86400000)),p=n=>String(n).padStart(2,'0'),ap=/am\/pm/i.test(sec),M=d.getUTCMonth(),h=d.getUTCHours();
+        const name=(o)=>d.toLocaleString('en-GB',{...o,timeZone:'UTC'});let hour=false;
+        return sec.replace(/\[\$[^\]]*\]|\[[^\]]*\]/g,'').replace(/"([^"]*)"|\\(.)|am\/pm|yyyy|yy|mmmm|mmm|mm|m|dddd|ddd|dd|d|hh|h|ss|s/gi,(t,q,esc,i,str)=>{
+          if(q!==undefined)return q;if(esc!==undefined)return esc;const k=t.toLowerCase();
+          if(k==='am/pm')return h<12?'AM':'PM';if(k[0]==='h'){hour=true;const x=ap?h%12||12:h;return k==='hh'?p(x):x}
+          if(k[0]==='s')return k==='ss'?p(d.getUTCSeconds()):d.getUTCSeconds();
+          if((k==='mm'||k==='m')&&(hour||/^\W*s/i.test(str.slice(i+t.length))))return k==='mm'?p(d.getUTCMinutes()):d.getUTCMinutes();
+          return{yyyy:d.getUTCFullYear(),yy:p(d.getUTCFullYear()%100),mmmm:name({month:'long'}),mmm:name({month:'short'}),mm:p(M+1),m:M+1,dddd:name({weekday:'long'}),ddd:name({weekday:'short'}),dd:p(d.getUTCDate()),d:d.getUTCDate()}[k];
+        });
+      }
+      const lit=s=>s.replace(/\[\$([^\]-]*)[^\]]*\]/g,'$1').replace(/\[[^\]]*\]/g,'').replace(/_./g,' ').replace(/\*./g,'').replace(/"([^"]*)"|\\(.)/g,(t,a,b)=>a??b);
+      const clean=sec.replace(/\[\$([^\]-]*)[^\]]*\]/g,'"$1"').replace(/\[[^\]]*\]/g,''),m=clean.match(/[#0?](?:[#0?,.]|\\,)*/);
+      if(!m)return lit(clean);
+      if(/E\+|\?\/|\/\?/i.test(clean))return general(v);
+      const pat=m[0].replace(/\\/g,''),[ip,dp='']=pat.split('.');
+      const indian=/\\,|##,##,##/.test(clean)||(cond&&/\\,/.test(code));
+      let n=Math.abs(v)*(bare.includes('%')?100:1);
+      if(!indian)n/=1000**(pat.match(/,+$/)||[''])[0].length;
+      const num=n.toLocaleString(indian?'en-IN':'en-US',{useGrouping:/,[#0]/.test(pat)||indian,minimumFractionDigits:(dp.match(/0/g)||[]).length,maximumFractionDigits:dp.replace(/,/g,'').length,minimumIntegerDigits:Math.max(1,(ip.match(/0/g)||[]).length)});
+      return(minus?'-':'')+lit(clean.slice(0,m.index))+num+lit(clean.slice(m.index+m[0].length));
+    }
+    const BUILTIN={1:'0',2:'0.00',3:'#,##0',4:'#,##0.00',9:'0%',10:'0.00%',14:'dd-mm-yyyy',15:'d-mmm-yy',16:'d-mmm',17:'mmm-yy',18:'h:mm AM/PM',19:'h:mm:ss AM/PM',20:'h:mm',21:'h:mm:ss',22:'dd-mm-yyyy h:mm',37:'#,##0;(#,##0)',38:'#,##0;(#,##0)',39:'#,##0.00;(#,##0.00)',40:'#,##0.00;(#,##0.00)',45:'mm:ss',47:'mm:ss'};
+    async function read(data){
+      const z=await JSZip.loadAsync(data).catch(()=>{throw Error('This is not a valid .xlsx file, or it is password protected.')});
+      const xml=async p=>z.file(p)?new DOMParser().parseFromString(await z.file(p).async('string'),'application/xml'):null;
+      const rels=async p=>{const i=p.lastIndexOf('/'),dir=p.slice(0,i),d=await xml(`${dir}/_rels/${p.slice(i+1)}.rels`),o={};
+        for(const r of all(d,'Relationship')){let t=at(r,'Target'),path=t.startsWith('/')?t.slice(1):dir+'/'+t;while(/[^/]+\/\.\.\//.test(path))path=path.replace(/[^/]+\/\.\.\//,'');o[at(r,'Id')]=path}return o};
+      const wb=await xml('xl/workbook.xml');if(!wb)throw Error('This is not a valid .xlsx file.');
+      const theme=all(one(await xml('xl/theme/theme1.xml'),'clrScheme'),'*').filter(e=>e.parentNode.localName==='clrScheme').map(e=>at(e.firstElementChild,'lastClr')||at(e.firstElementChild,'val'));
+      [theme[0],theme[1],theme[2],theme[3]]=[theme[1],theme[0],theme[3],theme[2]];
+      const color=(n,def)=>{if(!n)return def;let c=at(n,'rgb')?.slice(-6);if(at(n,'theme')!=null)c=theme[+at(n,'theme')];
+        if(at(n,'indexed')!=null)c={0:'000000',1:'FFFFFF',2:'FF0000',3:'00FF00',4:'0000FF',5:'FFFF00',8:'000000',9:'FFFFFF',10:'FF0000',22:'C0C0C0',23:'808080',64:'000000'}[at(n,'indexed')];
+        if(!c)return def;const t=+at(n,'tint')||0;return[0,2,4].map(i=>{const x=parseInt(c.substr(i,2),16);return Math.round(t>0?x+(255-x)*t:x*(1+t))/255})};
+      const st=await xml('xl/styles.xml'),kids=t=>[...(one(st,t)?.children||[])];
+      const codes={...BUILTIN};all(st,'numFmt').forEach(n=>codes[at(n,'numFmtId')]=at(n,'formatCode'));
+      const on=(n,t)=>{const e=one(n,t);return!!e&&at(e,'val')!=='0'&&at(e,'val')!=='false'};
+      const fonts=kids('fonts').map(f=>({b:on(f,'b'),i:on(f,'i'),u:on(f,'u'),size:+at(one(f,'sz'),'val')||11,name:at(one(f,'name'),'val')||'',color:color(one(f,'color'),[0,0,0])}));
+      const fills=kids('fills').map(f=>{const p=one(f,'patternFill');return p&&at(p,'patternType')==='solid'?color(one(p,'fgColor'),null):null});
+      const borders=kids('borders').map(b=>Object.fromEntries(['left','right','top','bottom'].map(s=>{const e=[...b.children].find(c=>c.localName===s||c.localName===(s==='left'?'start':s==='right'?'end':s));return[s,e&&at(e,'style')?{style:at(e,'style'),color:color(one(e,'color'),[0,0,0])}:null]})));
+      const xfs=kids('cellXfs').map(x=>{const a=one(x,'alignment');return{code:codes[at(x,'numFmtId')],font:fonts[+at(x,'fontId')]||{size:11,color:[0,0,0]},fill:fills[+at(x,'fillId')],border:borders[+at(x,'borderId')]||{},h:at(a,'horizontal'),v:at(a,'vertical'),wrap:at(a,'wrapText')==='1'||at(a,'wrapText')==='true',indent:+at(a,'indent')||0}});
+      const base=xfs[0]||{font:{size:11,color:[0,0,0]},border:{}};
+      const shared=all(await xml('xl/sharedStrings.xml'),'si').map(s=>all(s,'t').filter(t=>t.parentNode.localName!=='rPh').map(t=>t.textContent).join(''));
+      const d1904=['1','true'].includes(at(one(wb,'workbookPr'),'date1904')),wr=await rels('xl/workbook.xml'),sheets=[];let noValue=0,unsupported=0;
+      for(const s of all(wb,'sheet')){
+        if(at(s,'state')&&at(s,'state')!=='visible')continue;
+        const path=wr[s.getAttribute('r:id')],x=await xml(path);if(!x||!one(x,'sheetData'))continue;
+        const S={cells:new Map(),colW:{},rowH:{},hideC:{},hideR:{},merges:[],images:[],maxR:-1,maxC:-1,orient:at(one(x,'pageSetup'),'orientation'),defH:+at(one(x,'sheetFormatPr'),'defaultRowHeight')||15,defW:(+at(one(x,'sheetFormatPr'),'defaultColWidth')||9.14)*5.25};
+        const used=(r,c)=>{S.maxR=Math.max(S.maxR,r);S.maxC=Math.max(S.maxC,c)};
+        for(const c of all(x,'col'))for(let i=+at(c,'min')-1;i<Math.min(+at(c,'max'),500);i++){if(at(c,'width'))S.colW[i]=+at(c,'width')*5.25;if(at(c,'hidden')==='1')S.hideC[i]=1}
+        let r=-1;
+        for(const row of all(x,'row')){
+          r=at(row,'r')?+at(row,'r')-1:r+1;if(at(row,'ht'))S.rowH[r]=+at(row,'ht');if(at(row,'hidden')==='1')S.hideR[r]=1;
+          let c=-1;
+          for(const e of [...row.children]){
+            c=at(e,'r')?ref(at(e,'r'))[1]:c+1;
+            const style=xfs[+at(e,'s')]||base,type=at(e,'t'),v=one(e,'v')?.textContent;let text='',num=false;
+            if(type==='s')text=shared[+v]||'';else if(type==='inlineStr')text=all(e,'t').map(t=>t.textContent).join('');
+            else if(type==='b')text=v==='1'?'TRUE':'FALSE';else if(type==='str'||type==='e')text=v||'';
+            else if(v!=null){num=true;const isDate=/[dy]/i.test((style.code||'').replace(/"[^"]*"|\[[^\]]*\]/g,''));text=format(+v+(d1904&&isDate?1462:0),style.code)}
+            if(v==null&&one(e,'f'))noValue++;
+            S.cells.set(r+','+c,{style,text,num,mid:type==='b'||type==='e'});
+            if(text||style.fill||Object.values(style.border).some(Boolean))used(r,c);
+          }
+        }
+        for(const m of all(x,'mergeCell')){const [a,b]=at(m,'ref').split(':').map(ref);if(S.cells.get(a[0]+','+a[1])?.text){used(...a);used(...b)}S.merges.push([a[0],b[0],a[1],b[1]])}
+        const dr=one(x,'drawing');
+        if(dr){const dp=(await rels(path))[dr.getAttribute('r:id')],d=await xml(dp),ir=await rels(dp);
+          for(const a of [...all(d,'twoCellAnchor'),...all(d,'oneCellAnchor')]){
+            const pos=t=>{const n=one(a,t);return n&&{c:+one(n,'col').textContent,dx:+one(n,'colOff').textContent/12700,r:+one(n,'row').textContent,dy:+one(n,'rowOff').textContent/12700}};
+            const blip=one(a,'blip'),file=blip&&ir[blip.getAttribute('r:embed')],ext=one(a,'ext');
+            if(!file||!/\.(png|jpe?g)$/i.test(file)){unsupported++;continue}
+            const from=pos('from'),to=pos('to');S.images.push({from,to,w:(+at(ext,'cx')||0)/12700,h:(+at(ext,'cy')||0)/12700,png:/png$/i.test(file),data:await z.file(file).async('uint8array')});
+            used(to?to.r:from.r,to?to.c:from.c);
+          }}
+        if(S.maxR>=0)sheets.push(S);
+      }
+      if(!sheets.length)throw Error('This workbook has no visible data to convert.');
+      return{sheets,noValue,unsupported};
+    }
+    async function toPdf(book,opt){
+      const {PDFDocument,StandardFonts:F,rgb}=PDFLib,doc=await PDFDocument.create(),cache={},meas=document.createElement('canvas').getContext('2d');
+      const getFont=async f=>{const fam=/times|cambria|georgia/i.test(f.name)?['TimesRoman','TimesRomanBold','TimesRomanItalic','TimesRomanBoldItalic']:/courier|consolas/i.test(f.name)?['Courier','CourierBold','CourierOblique','CourierBoldOblique']:['Helvetica','HelveticaBold','HelveticaOblique','HelveticaBoldOblique'];
+        const k=fam[(f.b?1:0)+(f.i?2:0)];return cache[k]||=await doc.embedFont(F[k])};
+      const css=(f,s)=>`${f.i?'italic ':''}${f.b?'bold ':''}${s}px Arial, sans-serif`;
+      const col=c=>rgb(...c);
+      for(const S of book.sheets){
+        const nc=S.maxC+1,nr=S.maxR+1,W=[...Array(nc)].map((_,i)=>S.hideC[i]?0:S.colW[i]??S.defW),H=[...Array(nr)].map((_,r)=>{
+          if(S.hideR[r])return 0;if(S.rowH[r]!=null)return S.rowH[r];let h=S.defH;
+          for(let c=0;c<nc;c++){const e=S.cells.get(r+','+c);if(!e?.text||S.merges.some(m=>r>=m[0]&&r<=m[1]&&c>=m[2]&&c<=m[3]&&m[1]>m[0]))continue;
+            meas.font=css(e.style.font,e.style.font.size);const lines=e.style.wrap?e.text.split('\n').reduce((n,l)=>n+Math.max(1,Math.ceil(meas.measureText(l).width/Math.max(8,W[c]-4))),0):1;
+            h=Math.max(h,lines*e.style.font.size*1.2+3)}
+          return h});
+        const X=[0],Y=[0];W.forEach(w=>X.push(X.at(-1)+w));H.forEach(h=>Y.push(Y.at(-1)+h));
+        const M=28,o=opt.orient!=='auto'?opt.orient:S.orient==='landscape'||X[nc]>540?'landscape':'portrait',PW=o==='landscape'?841.89:595.28,PH=o==='landscape'?595.28:841.89;
+        const k=Math.min(1,(PW-2*M)/(X[nc]||1)),room=(PH-2*M)/k,merged=new Map();
+        S.merges.forEach(m=>{for(let r=m[0];r<=Math.min(m[1],nr-1);r++)for(let c=m[2];c<=Math.min(m[3],nc-1);c++)merged.set(r+','+c,m)});
+        for(let r0=0;r0<nr;){
+          let r1=r0+1;while(r1<nr&&Y[r1+1]-Y[r0]<=room)r1++;
+          if(r1<nr){let cut=r1;for(const m of S.merges)if(m[0]<cut&&m[1]>=cut&&m[0]>r0)cut=m[0];r1=cut}
+          const page=doc.addPage([PW,PH]),px=x=>M+x*k,py=y=>PH-M-(y-Y[r0])*k,boxes=[];
+          for(let r=r0;r<r1;r++)for(let c=0;c<nc;c++){
+            const m=merged.get(r+','+c);if(m&&(c!==m[2]||r!==Math.max(m[0],r0)))continue;
+            const top=m?m[0]:r,e=S.cells.get(top+','+c);
+            const x0=X[c],x1=X[Math.min(nc,m?m[3]+1:c+1)],y0=Y[r],y1=Y[Math.min(r1,m?m[1]+1:r+1)];
+            if(x1>x0&&y1>y0)boxes.push({r,c,m,e,x0,x1,y0,y1});
+          }
+          for(const b of boxes){
+            const f=b.e?.style.fill;
+            if(f)page.drawRectangle({x:px(b.x0),y:py(b.y1),width:(b.x1-b.x0)*k,height:(b.y1-b.y0)*k,color:col(f)});
+            if(opt.grid)page.drawRectangle({x:px(b.x0),y:py(b.y1),width:(b.x1-b.x0)*k,height:(b.y1-b.y0)*k,borderColor:rgb(.8,.8,.8),borderWidth:.4});
+          }
+          for(let r=r0;r<r1;r++)for(let c=0;c<nc;c++){
+            const b=S.cells.get(r+','+c)?.style.border,m=merged.get(r+','+c);if(!b||Y[r+1]===Y[r]||!W[c])continue;
+            const draw=(s,a,z)=>{if(!s)return;const t={medium:1.3,thick:2,double:1.6,hair:.25}[s.style]||(/^medium/.test(s.style)?1.3:.6);
+              page.drawLine({start:{x:px(a[0]),y:py(a[1])},end:{x:px(z[0]),y:py(z[1])},thickness:t*k,color:col(s.color),dashArray:/dash/i.test(s.style)?[3,2]:/dot/i.test(s.style)?[1,1]:undefined})};
+            if(!m||c===m[2])draw(b.left,[X[c],Y[r]],[X[c],Y[r+1]]);if(!m||c===m[3])draw(b.right,[X[c+1],Y[r]],[X[c+1],Y[r+1]]);
+            if(!m||r===m[0])draw(b.top,[X[c],Y[r]],[X[c+1],Y[r]]);if(!m||r===m[1])draw(b.bottom,[X[c],Y[r+1]],[X[c+1],Y[r+1]]);
+          }
+          for(const b of boxes){
+            const e=b.e;if(!e?.text)continue;const s=e.style,f=s.font,pdfFont=await getFont(f);
+            let size=f.size,plain=true;try{pdfFont.encodeText(e.text.replace(/\s/g,' '))}catch{plain=false}
+            const width=t=>{if(plain)return pdfFont.widthOfTextAtSize(t,size);meas.font=css(f,size*4);return meas.measureText(t).width/4};
+            const align=s.h&&s.h!=='general'?(s.h==='centerContinuous'?'center':s.h):e.num?'right':e.mid?'center':'left';
+            let {x0,x1}=b;const pad=2,indent=s.indent*7;let lines;
+            if(s.wrap||e.text.includes('\n')){
+              lines=[];for(const part of e.text.replace(/\r/g,'').split('\n')){let line='';
+                for(let word of part.split(' ')){const next=line?line+' '+word:word;
+                  if(width(next)<=x1-x0-2*pad-indent){line=next;continue}if(line)lines.push(line);
+                  while(word.length>1&&width(word)>x1-x0-2*pad){let n=word.length-1;while(n>1&&width(word.slice(0,n))>x1-x0-2*pad)n--;lines.push(word.slice(0,n));word=word.slice(n)}line=word}
+                lines.push(line)}
+              const fit=(b.y1-b.y0-1)/(lines.length*size*1.15);if(fit<1)size*=Math.max(.5,fit);
+            }else{
+              lines=[e.text.replace(/\t/g,' ')];
+              if(!e.num&&!b.m){const empty=c=>c>=0&&c<nc&&!S.cells.get(b.r+','+c)?.text&&!merged.has(b.r+','+c);let l=b.c,r=b.c;
+                while(width(lines[0])+2*pad>x1-x0){if(align!=='right'&&empty(r+1))x1=X[++r+1];else if(align!=='left'&&empty(l-1))x0=X[--l];else break}}
+              const w=width(lines[0]);if(w>x1-x0-pad-indent)size*=Math.max(.1,(x1-x0-pad-indent)/w);
+            }
+            const lh=size*1.15,total=lines.length*lh,h=b.y1-b.y0;
+            let top=s.v==='top'?b.y0+1:s.v==='center'?b.y0+(h-total)/2:b.y1-total-1;
+            for(const t of lines){
+              const w=width(t),x=align==='right'?x1-pad-indent-w:align==='center'?(x0+x1-w)/2:x0+pad+indent,base=top+size*.92;
+              if(plain)page.drawText(t,{x:px(x),y:py(base),size:size*k,font:pdfFont,color:col(f.color)});
+              else if(t){const cv=document.createElement('canvas');cv.width=Math.ceil(w*4)+8;cv.height=Math.ceil(size*6);const g=cv.getContext('2d');g.font=css(f,size*4);g.fillStyle=`rgb(${f.color.map(v=>Math.round(v*255))})`;g.fillText(t,0,size*4.4);
+                const img=await doc.embedPng(cv.toDataURL());page.drawImage(img,{x:px(x),y:py(base+size*.4),width:cv.width/4*k,height:cv.height/4*k})}
+              if(f.u)page.drawLine({start:{x:px(x),y:py(base+size*.14)},end:{x:px(x+w),y:py(base+size*.14)},thickness:size*.06*k,color:col(f.color)});
+              top+=lh;
+            }
+          }
+          for(const im of S.images){const a=im.from;if(a.r<r0||a.r>=r1||a.c>=nc)continue;
+            const x=X[a.c]+a.dx,y=Y[a.r]+a.dy,w=im.to?X[Math.min(nc,im.to.c)]+im.to.dx-x:im.w,h=im.to?Y[Math.min(nr,im.to.r)]+im.to.dy-y:im.h;
+            const img=im.png?await doc.embedPng(im.data):await doc.embedJpg(im.data);page.drawImage(img,{x:px(x),y:py(y+h),width:w*k,height:h*k})}
+          r0=r1;
+        }
+      }
+      return new Blob([await doc.save()],{type:'application/pdf'});
+    }
+    return{read,toPdf,format};
+  })();
+
   /* Protect and Unlock: qpdf compiled to WebAssembly does the real encryption */
   async function qpdfRun(data,job){
     if(typeof window.Module!=='function')throw Error('ENGINE');
@@ -719,6 +897,18 @@ if(ws){
       const z=new JSZip();done.forEach((d,i)=>z.file((z.file(d.name)?i+1+'_':'')+d.name,d.blob));
       return{blob:await z.generateAsync({type:'blob'}),name:'excel_files.zip',warn};
     },
+    async xls2pdf(fs){
+      const opt={orient:$('input[name=orient]:checked')?.value||'auto',grid:!!$('#grid')?.checked},done=[];let noValue=0,other=0;
+      for(const [n,f] of fs.entries()){
+        status(`Converting file ${n+1} of ${fs.length}…`);
+        const book=await E2P.read(await f.arrayBuffer());noValue+=book.noValue;other+=book.unsupported;
+        done.push({blob:await E2P.toPdf(book,opt),name:base(f)+'.pdf'});
+      }
+      const warn=[noValue&&`${noValue} formula cell(s) had no saved result and are blank. Open the file in Excel, save it and try again.`,other&&`${other} chart(s) or shape(s) are not included.`].filter(Boolean).join(' ');
+      if(done.length===1)return{...done[0],warn};
+      const z=new JSZip();done.forEach((d,i)=>z.file((z.file(d.name)?i+1+'_':'')+d.name,d.blob));
+      return{blob:await z.generateAsync({type:'blob'}),name:'pdf_files.zip',warn};
+    },
     async pdf2txt(fs){
       const b1=await fs[0].arrayBuffer(),b2=await fs[0].arrayBuffer(),pdf=await pdfjsLib.getDocument({data:b1}).promise,lib=await PD.load(b2,{ignoreEncryption:true}).catch(()=>null);let out='',lost=0;
       for(let i=1;i<=pdf.numPages;i++){
@@ -818,7 +1008,8 @@ if(ws){
   async function loadMeta(f){
     if(meta.has(f))return;meta.set(f,{});
     try{
-      if(!/\.pdf$/i.test(f.name))meta.set(f,{src:URL.createObjectURL(f)});
+      if(/\.xlsx$/i.test(f.name))meta.set(f,{src:'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="260"><rect width="200" height="260" fill="#fff"/><rect x="45" y="80" width="110" height="100" rx="12" fill="#1f7a45"/><text x="100" y="140" font-family="sans-serif" font-size="30" font-weight="700" fill="#fff" text-anchor="middle">XLSX</text></svg>')});
+      else if(!/\.pdf$/i.test(f.name))meta.set(f,{src:URL.createObjectURL(f)});
       else if(window.pdfjsLib){
         const pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise,pg=await pdf.getPage(1),b=pg.getViewport({scale:1});
         meta.set(f,{src:URL.createObjectURL(await render(pg,Math.min(1.2,300/b.width),.7)),pages:pdf.numPages});
@@ -1012,15 +1203,45 @@ if(ws){
     const drop=()=>{d=null};sb.addEventListener('pointerup',drop);sb.addEventListener('pointercancel',drop);
   }
 
+  /* auto delete: everything is cleared 1 hour after the first file is added, or on request */
+  const TTL=36e5,copies=[];let started=0,pending=null,wiping=false;
+  const pill=document.createElement('button');pill.type='button';pill.className='ttl';pill.hidden=true;
+  const box=document.createElement('dialog');box.className='ttlbox';
+  box.innerHTML='<h2>File available time</h2><p>Your files will be deleted automatically after</p><div class="clock"><span><b id="th">0</b>Hours</span><span><b id="tm">00</b>Minutes</span><span><b id="ts">00</b>Seconds</span></div><button type="button" class="btn pri" id="tdel">Delete it now</button> <button type="button" class="btn" id="tclose">Close</button>';
+  document.body.append(pill,box);
+  async function wipe(){
+    if(wiping)return;wiping=true;pill.textContent='Deleting…';
+    try{await pending}catch(e){}
+    if(sb&&copies.length){
+      const r=await sb.storage.from('pdf-files').remove(copies);
+      if(r.error){alert('The saved copy could not be deleted. Delete it from My files.')}
+      else await sb.from('file_history').delete().in('output_path',copies);
+    }
+    try{sessionStorage.setItem('wiped','1')}catch(e){}
+    files=[];location.reload();
+  }
+  function tick(){
+    if(files.length&&!started)started=Date.now();if(!files.length&&!copies.length)started=0;
+    pill.hidden=!started;if(!started||wiping)return;
+    const s=Math.max(0,Math.ceil((started+TTL-Date.now())/1000));
+    if(!s){wipe();return}
+    const h=Math.floor(s/3600),m=String(Math.floor(s/60)%60).padStart(2,'0'),x=String(s%60).padStart(2,'0');
+    pill.textContent=`🗑 Auto delete in ${h?h+':':''}${m}:${x}`;$('#th').textContent=h;$('#tm').textContent=m;$('#ts').textContent=x;
+  }
+  setInterval(tick,500);document.addEventListener('visibilitychange',tick);
+  pill.onclick=()=>{tick();box.showModal()};$('#tclose').onclick=()=>box.close();$('#tdel').onclick=()=>{box.close();wipe()};
+  try{if(sessionStorage.getItem('wiped')){sessionStorage.removeItem('wiped');$('#uperr').innerHTML='<div class="msg" role="status">Your files have been deleted.</div>'}}catch(e){}
+
   /* run, save, result */
   async function save(r){
     if(!sb)return '';
-    const path=`${user.id}/${crypto.randomUUID()}.${r.name.split('.').pop()}`;
+    const path=`${user.id}/${crypto.randomUUID().replace(/^/,'ttl-')}.${r.name.split('.').pop()}`;
     const up=await sb.storage.from('pdf-files').upload(path,r.blob,{contentType:(r.blob.type||'application/octet-stream').split(';')[0]});
     if(up.error)return 'Not saved to My files: '+up.error.message;
     const ins=await sb.from('file_history').insert({tool:key,input_names:files.map(f=>f.name),output_name:r.name,output_path:path,input_size:files.reduce((a,f)=>a+f.size,0),output_size:r.blob.size});
     if(ins.error){await sb.storage.from('pdf-files').remove([path]);return 'Not saved to My files: '+ins.error.message}
-    return 'A copy is saved in My files.';
+    copies.push(path);
+    return 'A copy is saved in My files for 1 hour.';
   }
   function showDone(r,note){
     $('#res').innerHTML=`<div class="done"><h2>Your file is ready</h2><p class="mu">${esc(r.name)} · ${fmt(r.blob.size)}</p><a class="btn pri lg" download="${esc(r.name)}" href="${URL.createObjectURL(r.blob)}">Download</a><p class="mu">${esc(note)}</p>${r.warn?`<p class="msg err" role="alert">${esc(r.warn)}</p>`:''}<div class="row2"><button class="btn" id="back">Back to options</button><button class="btn" id="again">Start over</button></div></div>`;
@@ -1038,7 +1259,7 @@ if(ws){
       if(key==='merge'&&files.length<2)throw Error('Choose at least 2 PDF files to merge.');
       go.disabled=true;status('Working…');
       const r=await R[key](files);
-      showDone(r,user?await save(r):'Log in to keep a copy in My files.');
+      showDone(r,user?await(pending=save(r)):'Log in to keep a copy in My files.');
     }catch(e){
       let m=e.message||String(e);
       if(m==='ENGINE')m='Could not load the security engine. Check your internet connection, reload the page and try again.';
