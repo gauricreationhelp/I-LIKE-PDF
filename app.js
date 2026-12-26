@@ -433,8 +433,189 @@ if(ws){
       z.file('word/document.xml',`${H}<w:document xmlns:w="${O}wordprocessingml/2006/main" xmlns:r="${O}officeDocument/2006/relationships" xmlns:wp="${O}drawingml/2006/wordprocessingDrawing" xmlns:a="${O}drawingml/2006/main" xmlns:pic="${O}drawingml/2006/picture" xmlns:mc="${O}markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>${body.join('')}</w:body></w:document>`);
       return z.generateAsync({type:'blob',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',compression:'DEFLATE'});
     }
-    return{readPage,layoutPage,docxBlob,exactPage,exactDocx};
+    return{readPage,layoutPage,docxBlob,exactPage,exactDocx,drawPage,inkColor};
   })();
+  /* PDF to Excel: rebuild the grid from the ruled lines, fills and text positions of each page */
+  const XL=(()=>{
+    async function graphics(pg,vp){
+      const O=pdfjsLib.OPS,U=pdfjsLib.Util,list=await pg.getOperatorList(),H=[],V=[],F=[],stack=[];
+      let m=vp.transform.slice(),fill='000000',path=[],rects=[];
+      const pt=(x,y)=>U.applyTransform([x,y],m);
+      const line=(a,b)=>{if(Math.abs(a[1]-b[1])<1&&Math.abs(a[0]-b[0])>4)H.push({p:a[1],a:Math.min(a[0],b[0]),b:Math.max(a[0],b[0])});else if(Math.abs(a[0]-b[0])<1&&Math.abs(a[1]-b[1])>4)V.push({p:a[0],a:Math.min(a[1],b[1]),b:Math.max(a[1],b[1])})};
+      list.fnArray.forEach((fn,i)=>{
+        const g=list.argsArray[i];
+        if(fn===O.save)stack.push([m,fill]);
+        else if(fn===O.restore||fn===O.paintFormXObjectEnd){const s=stack.pop();if(s)[m,fill]=s}
+        else if(fn===O.paintFormXObjectBegin){stack.push([m,fill]);if(g[0])m=U.transform(m,g[0])}
+        else if(fn===O.transform)m=U.transform(m,g);
+        else if(fn===O.setFillRGBColor)fill=[0,1,2].map(k=>g[k].toString(16).padStart(2,'0')).join('').toUpperCase();
+        else if(fn===O.constructPath){
+          const [ops,c]=g;let k=0,cur=null,start=null;
+          for(const op of ops){
+            if(op===O.moveTo){cur=start=pt(c[k++],c[k++])}
+            else if(op===O.lineTo){const n=pt(c[k++],c[k++]);path.push([cur,n]);cur=n}
+            else if(op===O.rectangle){const x=c[k++],y=c[k++],w=c[k++],h=c[k++],q=[pt(x,y),pt(x+w,y),pt(x+w,y+h),pt(x,y+h)];q.forEach((p,j)=>path.push([p,q[(j+1)%4]]));
+              const xs=q.map(p=>p[0]),ys=q.map(p=>p[1]);rects.push({x0:Math.min(...xs),x1:Math.max(...xs),y0:Math.min(...ys),y1:Math.max(...ys)})}
+            else if(op===O.closePath){if(cur&&start)path.push([cur,start]);cur=start}
+            else k+=op===O.curveTo?6:4;
+          }
+        }else{
+          const stroke=[O.stroke,O.closeStroke,O.fillStroke,O.eoFillStroke,O.closeFillStroke,O.closeEOFillStroke].includes(fn),
+            filled=[O.fill,O.eoFill,O.fillStroke,O.eoFillStroke,O.closeFillStroke,O.closeEOFillStroke].includes(fn);
+          if(!stroke&&!filled&&fn!==O.endPath)return;
+          if(stroke)path.forEach(s=>s[0]&&line(...s));
+          if(filled)for(const r of rects){
+            const w=r.x1-r.x0,h=r.y1-r.y0;
+            if(h<2.5&&w>4)H.push({p:(r.y0+r.y1)/2,a:r.x0,b:r.x1});else if(w<2.5&&h>4)V.push({p:(r.x0+r.x1)/2,a:r.y0,b:r.y1});
+            else if(fill!=='FFFFFF'&&w*h<vp.width*vp.height*.9)F.push({...r,c:fill});
+          }
+          path=[];rects=[];
+        }
+      });
+      return{H,V,F};
+    }
+    const uniq=(a,t)=>a.sort((x,y)=>x-y).filter((v,i,s)=>!i||v-s[i-1]>t);
+    function tables(H,V){
+      const all=[...H.map(l=>({...l,h:1})),...V],par=all.map((_,i)=>i),find=i=>par[i]===i?i:par[i]=find(par[i]);
+      all.forEach((a,i)=>{if(a.h)all.forEach((b,j)=>{if(!b.h&&b.p>=a.a-3&&b.p<=a.b+3&&a.p>=b.a-3&&a.p<=b.b+3)par[find(i)]=find(j)})});
+      const groups={};all.forEach((l,i)=>(groups[find(i)]||=[]).push(l));
+      return Object.values(groups).map(g=>{const h=g.filter(l=>l.h),v=g.filter(l=>!l.h);if(!h.length||!v.length)return null;
+        return{xs:uniq([...v.map(l=>l.p),Math.min(...h.map(l=>l.a)),Math.max(...h.map(l=>l.b))],3),ys:uniq([...h.map(l=>l.p),Math.min(...v.map(l=>l.a)),Math.max(...v.map(l=>l.b))],3)}})
+        .filter(t=>t&&(t.xs.length>2||t.ys.length>2));
+    }
+    const covered=(L,p,a,b)=>L.reduce((s,l)=>Math.abs(l.p-p)<3?s+Math.max(0,Math.min(b,l.b)-Math.max(a,l.a)):s,0)>(b-a)*.6;
+    async function readSheetPage(pg){
+      const vp=pg.getViewport({scale:1}),g=await graphics(pg,vp),tc=await pg.getTextContent(),items=[];
+      const sc=Math.min(2,Math.sqrt(4e6/(vp.width*vp.height))),full=await DW.drawPage(pg,sc,false),bg=await DW.drawPage(pg,sc,true);
+      const W=full.width,a=full.getContext('2d').getImageData(0,0,W,full.height).data,b=bg.getContext('2d').getImageData(0,0,W,full.height).data;
+      for(const it of tc.items){
+        if(!it.str||!it.str.trim())continue;
+        const m=pdfjsLib.Util.transform(vp.transform,it.transform),x=m[4],y=m[5],size=Math.hypot(m[2],m[3]),w=it.width;
+        if(items.some(o=>o.s===it.str&&Math.abs(o.x-x)<1.5&&Math.abs(o.y-y)<1.5))continue;
+        let font='';try{font=pg.commonObjs.get(it.fontName).name||''}catch(e){}
+        const color=DW.inkColor(a,b,W,{x0:Math.max(0,Math.floor(x*sc)),x1:Math.min(W,Math.ceil((x+w)*sc)),y0:Math.max(0,Math.floor((y-.9*size)*sc)),y1:Math.min(full.height,Math.ceil((y+.3*size)*sc))});
+        items.push({s:it.str,x,y,w,size,color:color||'000000',b:/bold|black|heavy/i.test(font),i:/italic|oblique/i.test(font)});
+      }
+      full.width=bg.width=0;
+      return{W:vp.width,Hh:vp.height,items,...g,T:tables(g.H,g.V)};
+    }
+    function join(items){
+      const lines=[];
+      for(const t of [...items].sort((p,q)=>p.y-q.y||p.x-q.x)){const l=lines.find(l=>Math.abs(l[0].y-t.y)<t.size*.5);l?l.push(t):lines.push([t])}
+      return lines.map(l=>l.sort((p,q)=>p.x-q.x).reduce((s,t,k)=>s+(k&&t.x-(l[k-1].x+l[k-1].w)>t.size*.18&&!/\s$/.test(s)?' ':'')+t.s,'').trim()).join('\n');
+    }
+    /* stack pages downwards so "one sheet" uses the same grid logic */
+    function combine(pages){
+      const P={W:0,Hh:0,items:[],H:[],V:[],F:[],T:[]};
+      for(const p of pages){const d=P.Hh;
+        P.items.push(...p.items.map(t=>({...t,y:t.y+d})));
+        P.H.push(...p.H.map(l=>({...l,p:l.p+d})));P.V.push(...p.V.map(l=>({...l,a:l.a+d,b:l.b+d})));
+        P.F.push(...p.F.map(f=>({...f,y0:f.y0+d,y1:f.y1+d})));P.T.push(...p.T.map(t=>({xs:t.xs,ys:t.ys.map(y=>y+d)})));
+        P.W=Math.max(P.W,p.W);P.Hh+=p.Hh}
+      return P;
+    }
+    function layout(P){
+      const inT=(t,T)=>{const cx=t.x+t.w/2,cy=t.y-t.size*.35;return cx>T.xs[0]&&cx<T.xs.at(-1)&&cy>T.ys[0]&&cy<T.ys.at(-1)};
+      const free=P.items.filter(t=>!P.T.some(T=>inT(t,T))),lines=[];
+      for(const t of free.sort((p,q)=>p.y-q.y||p.x-q.x)){const l=lines.find(l=>Math.abs(l.y-t.y)<t.size*.5);l?l.items.push(t):lines.push({y:t.y,items:[t]})}
+      const segs=[],cols=[];
+      for(const l of lines){const s=[];for(const t of l.items.sort((p,q)=>p.x-q.x)){const g=s.at(-1);g&&t.x-g.x1<t.size*1.2?(g.items.push(t),g.x1=Math.max(g.x1,t.x+t.w)):s.push({x0:t.x,x1:t.x+t.w,items:[t]})}
+        s.forEach(g=>{g.top=Math.min(...g.items.map(t=>t.y-t.size));g.multi=s.length>1;segs.push(g)})}
+      for(const g of segs.filter(g=>g.multi).sort((p,q)=>p.x0-q.x0)){const c=cols.at(-1);c&&g.x0<=c[1]?c[1]=Math.max(c[1],g.x1):cols.push([g.x0,g.x1])}
+      const xs=[...P.T.flatMap(T=>T.xs),...cols.map(c=>c[0]-2)],ys=P.T.flatMap(T=>T.ys);
+      for(const g of segs){if(!P.T.some(T=>g.top>T.ys[0]-3&&g.top<T.ys.at(-1)))ys.push(g.top)}
+      if(!segs.every(g=>g.multi)||!xs.length)xs.push(Math.min(...segs.map(g=>g.x0-2),...P.T.map(T=>T.xs[0])));
+      const right=Math.max(...xs,...P.items.map(t=>t.x+t.w)),bottom=Math.max(...ys,...P.items.map(t=>t.y+t.size*.4));
+      const X=uniq(xs,3),Y=uniq(ys,3);if(right-X.at(-1)>3)X.push(right+4);if(bottom-Y.at(-1)>3)Y.push(bottom);
+      const idx=(A,v)=>{let k=0;while(k<A.length-2&&A[k+1]<=v+3)k++;return k},near=(A,v)=>A.reduce((k,x,i)=>Math.abs(x-v)<Math.abs(A[k]-v)?i:k,0);
+      const nc=X.length-1,nr=Y.length-1,cells=new Map(),merges=[],taken=new Set(),key=(r,c)=>r+','+c;
+      const put=(r,c,items,al,va)=>{const k=key(r,c),o=cells.get(k);o?o.items.push(...items):cells.set(k,{items:[...items],al,va})};
+      for(const T of P.T){
+        const C=T.xs.length-1,R=T.ys.length-1,par=[...Array(C*R).keys()],find=i=>par[i]===i?i:par[i]=find(par[i]);
+        for(let r=0;r<R;r++)for(let c=0;c<C;c++){
+          if(c<C-1&&!covered(P.V,T.xs[c+1],T.ys[r],T.ys[r+1]))par[find(r*C+c)]=find(r*C+c+1);
+          if(r<R-1&&!covered(P.H,T.ys[r+1],T.xs[c],T.xs[c+1]))par[find(r*C+c)]=find(r*C+C+c);
+        }
+        const G={};par.forEach((_,i)=>(G[find(i)]||=[]).push([Math.floor(i/C),i%C]));
+        const regions=Object.values(G).flatMap(g=>{const rs=g.map(q=>q[0]),cs=g.map(q=>q[1]),b=[Math.min(...rs),Math.max(...rs),Math.min(...cs),Math.max(...cs)];
+          return(b[1]-b[0]+1)*(b[3]-b[2]+1)===g.length?[b]:g.map(([r,c])=>[r,r,c,c])});
+        for(const [r0,r1,c0,c1] of regions){
+          const x0=T.xs[c0],x1=T.xs[c1+1],y0=T.ys[r0],y1=T.ys[r1+1],inside=P.items.filter(t=>inT(t,{xs:[x0,x1],ys:[y0,y1]}));
+          const R0=near(Y,y0),R1=Math.max(R0,near(Y,y1)-1),C0=near(X,x0),C1=Math.max(C0,near(X,x1)-1);
+          if(R1>R0||C1>C0){let clash=false;for(let r=R0;r<=R1;r++)for(let c=C0;c<=C1;c++){clash||=taken.has(key(r,c));taken.add(key(r,c))}if(!clash)merges.push([R0,R1,C0,C1])}
+          if(!inside.length)continue;
+          const L=Math.min(...inside.map(t=>t.x))-x0,Rg=x1-Math.max(...inside.map(t=>t.x+t.w));
+          put(R0,C0,inside,L>4&&Math.abs(L-Rg)<Math.max(3,(x1-x0)*.1)?'center':Rg<L?'right':'left','center');
+        }
+      }
+      for(const g of segs){
+        const r=idx(Y,g.top),mid=(g.x0+g.x1)/2;
+        if(!g.multi&&nc>1&&Math.abs(mid-P.W/2)<8&&g.x0-X[0]>20){const row=[...Array(nc).keys()].map(c=>key(r,c));
+          if(!row.some(k=>taken.has(k)||cells.has(k))){row.forEach(k=>taken.add(k));merges.push([r,r,0,nc-1]);put(r,0,g.items,'center','top');continue}}
+        const k=g.multi&&cols.find(c=>g.x0>=c[0]&&g.x0<=c[1]);put(r,idx(X,k?k[0]-2:g.x0),g.items,g.multi&&typed(join(g.items))?'right':'left','top');
+      }
+      return{X,Y,nc,nr,cells,merges,P};
+    }
+    function typed(s){
+      const m=s.match(/^(-?)(\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d\d)*,\d{3}|\d+)(\.\d+)?(%?)$/);
+      if(!m)return null;
+      const digits=m[2].replace(/,/g,''),group=m[2].includes(','),dec=m[3]?m[3].length-1:0;
+      if((digits.length>1&&digits[0]==='0')||digits.length+dec>15||(!group&&!dec&&digits.length>11))return null;
+      const d=dec?'.'+'0'.repeat(dec):'',indian=group&&!/^\d{1,3}(,\d{3})+$/.test(m[2]);
+      let fmt=indian?`[>=10000000]##\\,##\\,##\\,##0${d};[>=100000]##\\,##\\,##0${d};##,##0${d}`:(group?'#,##0':'0')+d;
+      let v=Number(m[1]+digits+(m[3]||''));if(m[4]){v/=100;fmt='0'+d+'%'}
+      return{v,fmt};
+    }
+    async function workbook(sheets){
+      const z=new JSZip(),head='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',O='http://schemas.openxmlformats.org/',S=O+'spreadsheetml/2006/main',RT=O+'officeDocument/2006/relationships/';
+      const reg=first=>{const a=[first];return{a,id:x=>{let i=a.indexOf(x);return i<0?a.push(x)-1:i}}};
+      const fonts=reg('<font><sz val="10"/><name val="Arial"/></font>'),fills=reg('<fill><patternFill patternType="none"/></fill>'),borders=reg('<border/>'),fmts=[],xfs=reg('<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>');
+      fills.a.push('<fill><patternFill patternType="gray125"/></fill>');
+      const col=n=>{let s='';for(n++;n;n=Math.floor((n-1)/26))s=String.fromCharCode(65+(n-1)%26)+s;return s};
+      sheets.forEach((L,si)=>{
+        const {X,Y,nc,nr,cells,merges,P}=L;let rows='';
+        for(let r=0;r<nr;r++){
+          let row='';
+          for(let c=0;c<nc;c++){
+            const x0=X[c],x1=X[c+1],y0=Y[r],y1=Y[r+1],cell=cells.get(r+','+c),t=cell&&cell.items[0],mx=(x0+x1)/2,my=(y0+y1)/2;
+            const f=[...P.F].reverse().find(f=>mx>f.x0&&mx<f.x1&&my>f.y0&&my<f.y1);
+            const side=(n,on)=>on?`<${n} style="thin"><color rgb="FF000000"/></${n}>`:`<${n}/>`;
+            const bd=borders.id(`<border>${side('left',covered(P.V,x0,y0,y1))}${side('right',covered(P.V,x1,y0,y1))}${side('top',covered(P.H,y0,x0,x1))}${side('bottom',covered(P.H,y1,x0,x1))}<diagonal/></border>`);
+            const fi=f?fills.id(`<fill><patternFill patternType="solid"><fgColor rgb="FF${f.c}"/></patternFill></fill>`):0;
+            let fo=0,nf=0,al='',text='',num=null;
+            if(t){
+              fo=fonts.id(`<font>${t.b?'<b/>':''}${t.i?'<i/>':''}<sz val="${Math.round(t.size*2)/2}"/><color rgb="FF${t.color}"/><name val="Arial"/></font>`);
+              text=join(cell.items);num=typed(text);
+              if(num){let i=fmts.indexOf(num.fmt);if(i<0)i=fmts.push(num.fmt)-1;nf=164+i}
+              al=`<alignment horizontal="${cell.al}" vertical="${cell.va}"${text.includes('\n')?' wrapText="1"':''}/>`;
+            }
+            const s=xfs.id(`<xf numFmtId="${nf}" fontId="${fo}" fillId="${fi}" borderId="${bd}" xfId="0" applyNumberFormat="1" applyAlignment="1">${al}</xf>`),ref=col(c)+(r+1);
+            row+=num?`<c r="${ref}" s="${s}"><v>${num.v}</v></c>`:text?`<c r="${ref}" s="${s}" t="inlineStr"><is><t xml:space="preserve">${X_(text)}</t></is></c>`:s?`<c r="${ref}" s="${s}"/>`:'';
+          }
+          rows+=`<row r="${r+1}" ht="${Math.min(409,Y[r+1]-Y[r]).toFixed(2)}" customHeight="1">${row}</row>`;
+        }
+        const widths=X.slice(1).map((x,i)=>`<col min="${i+1}" max="${i+1}" width="${Math.min(255,Math.max(1,((x-X[i])*4/3*1.04)/7)).toFixed(2)}" customWidth="1"/>`).join('');
+        z.file(`xl/worksheets/sheet${si+1}.xml`,`${head}<worksheet xmlns="${S}"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0" showGridLines="0"/></sheetViews><cols>${widths}</cols><sheetData>${rows}</sheetData>${merges.length?`<mergeCells count="${merges.length}">${merges.map(([a,b,c,d])=>`<mergeCell ref="${col(c)}${a+1}:${col(d)}${b+1}"/>`).join('')}</mergeCells>`:''}<pageMargins left="0.3" right="0.3" top="0.4" bottom="0.4" header="0" footer="0"/><pageSetup paperSize="9" orientation="${P.W>P.Hh&&sheets.length*0+P.W>600?'landscape':'portrait'}" fitToWidth="1" fitToHeight="0"/></worksheet>`);
+      });
+      const n=sheets.map((_,i)=>i+1),ct='application/vnd.openxmlformats-officedocument.spreadsheetml.';
+      z.file('[Content_Types].xml',`${head}<Types xmlns="${O}package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${ct}sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="${ct}styles+xml"/>${n.map(i=>`<Override PartName="/xl/worksheets/sheet${i}.xml" ContentType="${ct}worksheet+xml"/>`).join('')}</Types>`);
+      z.file('_rels/.rels',`${head}<Relationships xmlns="${O}package/2006/relationships"><Relationship Id="rId1" Type="${RT}officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+      z.file('xl/workbook.xml',`${head}<workbook xmlns="${S}" xmlns:r="${O}officeDocument/2006/relationships"><sheets>${n.map(i=>`<sheet name="${sheets.length>1?'Page '+i:'Sheet1'}" sheetId="${i}" r:id="rId${i}"/>`).join('')}</sheets></workbook>`);
+      z.file('xl/_rels/workbook.xml.rels',`${head}<Relationships xmlns="${O}package/2006/relationships">${n.map(i=>`<Relationship Id="rId${i}" Type="${RT}worksheet" Target="worksheets/sheet${i}.xml"/>`).join('')}<Relationship Id="rId${n.length+1}" Type="${RT}styles" Target="styles.xml"/></Relationships>`);
+      z.file('xl/styles.xml',`${head}<styleSheet xmlns="${S}">${fmts.length?`<numFmts count="${fmts.length}">${fmts.map((f,i)=>`<numFmt numFmtId="${164+i}" formatCode="${X_(f)}"/>`).join('')}</numFmts>`:''}<fonts count="${fonts.a.length}">${fonts.a.join('')}</fonts><fills count="${fills.a.length}">${fills.a.join('')}</fills><borders count="${borders.a.length}">${borders.a.join('')}</borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="${xfs.a.length}">${xfs.a.join('')}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`);
+      return z.generateAsync({type:'blob',mimeType:ct+'sheet',compression:'DEFLATE'});
+    }
+    const X_=s=>s.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g,'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    async function convert(data,oneSheet,onPage){
+      const pdf=await pdfjsLib.getDocument({data}).promise,pages=[];
+      for(let i=1;i<=pdf.numPages;i++){onPage(i,pdf.numPages);pages.push(await readSheetPage(await pdf.getPage(i)))}
+      const used=pages.filter(p=>p.items.length);
+      if(!used.length)throw Error('No text found. This looks like a scanned PDF. This tool does not do OCR.');
+      return{blob:await workbook((oneSheet?[combine(used)]:used).map(layout)),skipped:pages.length-used.length};
+    }
+    return{convert};
+  })();
+
   /* Protect and Unlock: qpdf compiled to WebAssembly does the real encryption */
   async function qpdfRun(data,job){
     if(typeof window.Module!=='function')throw Error('ENGINE');
@@ -526,6 +707,17 @@ if(ws){
       if(out.every(p=>p.empty))throw Error('No text found. This looks like a scanned PDF, which holds only pictures of pages.');
       const lost=out.reduce((a,p)=>a+(p.lost||0),0);
       return{blob:await DW.docxBlob(out),name:base(fs[0])+'.docx',warn:lost?LOSTMSG(lost):''};
+    },
+    async pdf2xls(fs){
+      const one=!!$('#x-one')?.checked,done=[];let skipped=0;
+      for(const [n,f] of fs.entries()){
+        const r=await XL.convert(new Uint8Array(await f.arrayBuffer()),one,(i,t)=>status(`File ${n+1} of ${fs.length}: page ${i} of ${t}…`));
+        skipped+=r.skipped;done.push({blob:r.blob,name:base(f)+'.xlsx'});
+      }
+      const warn=skipped?`${skipped} page(s) had no text (scanned or blank) and were left out.`:'';
+      if(done.length===1)return{...done[0],warn};
+      const z=new JSZip();done.forEach((d,i)=>z.file((z.file(d.name)?i+1+'_':'')+d.name,d.blob));
+      return{blob:await z.generateAsync({type:'blob'}),name:'excel_files.zip',warn};
     },
     async pdf2txt(fs){
       const b1=await fs[0].arrayBuffer(),b2=await fs[0].arrayBuffer(),pdf=await pdfjsLib.getDocument({data:b1}).promise,lib=await PD.load(b2,{ignoreEncryption:true}).catch(()=>null);let out='',lost=0;
